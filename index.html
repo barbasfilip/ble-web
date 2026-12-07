@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Teplomer SHT40</title>
+<style>
+  /* Jedna obrazovka: veľká teplota, pod ňou vlhkosť a batéria, história s grafom, tlačidlo dole */
+  :root {
+    --bg: #eef2f4; --panel: #ffffff; --fg: #14212b; --muted: #5f707c; --line: #d5dde2; --chip: #e3e9ed;
+    --temp: #d9480f; --hum: #1971c2; --ok: #2b8a3e; --wait: #e67700; --low: #c92a2a;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    --font-num: ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI", Roboto, sans-serif;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1720; --panel: #18232e; --fg: #e8eef2; --muted: #8fa1ad; --line: #2a3946; --chip: #22303c;
+      --temp: #ff8a4c; --hum: #5fa8f0; --ok: #51cf66; --wait: #ffa94d; --low: #ff6b6b;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.4 var(--font); -webkit-tap-highlight-color: transparent; }
+  main {
+    min-height: 100%; max-width: 520px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 16px;
+    padding-top: max(20px, env(safe-area-inset-top));
+    padding-bottom: max(20px, env(safe-area-inset-bottom));
+    padding-left: max(16px, env(safe-area-inset-left));
+    padding-right: max(16px, env(safe-area-inset-right));
+  }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  .status { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+  .status[data-state="on"] .dot { background: var(--ok); }
+  .status[data-state="busy"] .dot { background: var(--wait); animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { .status[data-state="busy"] .dot { animation: none; } }
+
+  .card { background: var(--panel); border-radius: 20px; padding: 20px; min-width: 0; }
+  .label { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .sub { font-size: 13px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .num { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-weight: 600; }
+  .temp-value { font-size: clamp(64px, 24vw, 104px); line-height: 1; color: var(--temp); margin-top: 8px; }
+  .temp-value small { font-size: .35em; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .mid-value { font-size: 36px; line-height: 1.1; margin-top: 6px; }
+  .hum { color: var(--hum); }
+  .bar { height: 6px; border-radius: 3px; background: var(--line); margin-top: 12px; overflow: hidden; }
+  .bar span { display: block; height: 100%; width: 0; transition: width .4s; }
+  #hum-bar { background: var(--hum); }
+  #batt-bar { background: var(--ok); }
+  #batt-card[data-low] #batt-bar { background: var(--low); }
+  #batt-card[data-low] #batt { color: var(--low); }
+
+  .hist-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg { display: inline-flex; background: var(--chip); border-radius: 10px; padding: 2px; }
+  .seg button {
+    font: 500 13px var(--font); border: 0; background: transparent; color: var(--muted);
+    padding: 6px 10px; border-radius: 8px; cursor: pointer; width: auto;
+  }
+  .seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+  .ranges { margin-top: 12px; }
+  .readout { margin-top: 14px; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
+  .readout .big { font-size: 22px; }
+  .readout .small { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stats div { min-width: 0; }
+  .stats .num { font-size: 18px; display: block; }
+  .chart { position: relative; margin-top: 10px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+  .chart svg { display: block; width: 100%; height: 170px; overflow: visible; }
+  .axis { fill: var(--muted); font-size: 10px; font-family: var(--font); }
+  .empty { fill: var(--muted); font-size: 13px; font-family: var(--font); }
+  .count { font-size: 12px; color: var(--muted); margin-top: 8px; font-variant-numeric: tabular-nums; }
+
+  .updated { font-size: 13px; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
+  .spacer { flex: 1; }
+  .main-btn {
+    font: 600 17px var(--font); width: 100%; padding: 16px; border: 0; border-radius: 14px;
+    background: var(--fg); color: var(--bg); cursor: pointer;
+  }
+  .main-btn.secondary { background: var(--panel); color: var(--fg); border: 1px solid var(--line); }
+  .main-btn:disabled { opacity: .4; }
+  button:focus-visible { outline: 3px solid var(--hum); outline-offset: 2px; }
+  .notice { background: var(--panel); border-radius: 14px; padding: 16px; font-size: 15px; }
+  .notice b { display: block; margin-bottom: 4px; }
+  .del summary { cursor: pointer; list-style: none; }
+  .del summary::-webkit-details-marker { display: none; }
+  .del summary::after { content: ' ▸'; }
+  .del[open] summary::after { content: ' ▾'; }
+  .del-grid { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 12px; }
+  .del-grid label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .del-grid input {
+    font: 15px var(--font); padding: 8px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg); color: var(--fg); min-width: 0; width: 100%; box-sizing: border-box;
+  }
+  .sensor-err { font-size: 13px; color: var(--low); margin-top: 8px; }
+  .main-btn.danger { background: var(--low); color: #fff; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Teplomer SHT40</h1>
+    <div class="status" id="status" data-state="off"><span class="dot"></span><span id="status-text">Odpojené</span></div>
+  </header>
+
+  <div class="notice" id="unsupported" hidden>
+    <b>Tento prehliadač nevie používať Bluetooth.</b>
+    Na iPhone otvorte túto stránku v aplikácii Bluefy (zadarmo v App Store). Na Androide a počítači funguje Chrome.
+  </div>
+
+  <section class="card">
+    <div class="label">Teplota</div>
+    <div class="temp-value num"><span id="temp">--,-</span><small>°C</small></div>
+    <div class="sub" id="temp-age"></div>
+    <div class="sensor-err" id="sensor-err" role="alert" hidden><b>Teplomer nenašiel senzor.</b> Teplota a vlhkosť sa neposielajú, lebo je chyba v teplomeri. Skontroluj, či je senzor SHT40 zapojený v konektore μŠup, a stlač na teplomeri RESET. História a mazanie meraní fungujú aj tak.</div>
+  </section>
+
+  <div class="row">
+    <section class="card">
+      <div class="label">Vlhkosť</div>
+      <div class="mid-value num hum"><span id="hum">--</span> %</div>
+      <div class="bar"><span id="hum-bar"></span></div>
+    </section>
+    <section class="card" id="batt-card">
+      <div class="label">Batéria</div>
+      <div class="mid-value num"><span id="batt">--</span> %</div>
+      <div class="bar"><span id="batt-bar"></span></div>
+      <div class="sub" id="batt-v">Zobrazí sa po pripojení</div>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="hist-head">
+      <div class="label">História</div>
+      <div class="seg" id="metric">
+        <button type="button" data-m="v" aria-pressed="true">Teplota</button>
+        <button type="button" data-m="h" aria-pressed="false">Vlhkosť</button>
+      </div>
+    </div>
+    <div class="seg ranges" id="range">
+      <button type="button" data-r="24" aria-pressed="true">24 h</button>
+      <button type="button" data-r="168" aria-pressed="false">7 dní</button>
+      <button type="button" data-r="720" aria-pressed="false">30 dní</button>
+      <button type="button" data-r="0" aria-pressed="false">Všetko</button>
+    </div>
+    <div class="readout" id="readout"></div>
+    <div class="chart" id="chart-wrap">
+      <svg id="chart" viewBox="0 0 320 170" preserveAspectRatio="none" role="img" aria-label="Graf histórie meraní"></svg>
+    </div>
+    <div class="count" id="count"></div>
+  </section>
+
+  <details class="card del">
+    <summary class="label">Vymazať merania</summary>
+    <div class="sub">Vymaže merania z obdobia (napr. z testovania) v teplomere aj v tomto zariadení. Treba byť pripojený k teplomeru.</div>
+    <div class="del-grid">
+      <label>Od <input type="datetime-local" id="del-from"></label>
+      <label>Do (vrátane tejto minúty) <input type="datetime-local" id="del-to"></label>
+    </div>
+    <div class="sub" id="del-info"></div>
+    <button class="main-btn danger" id="del-btn" type="button" disabled>Vymazať</button>
+  </details>
+
+  <div class="updated" id="updated">Teplomer meria raz za hodinu. Pred pripojením sa dotkni tlačidla na teplomeri (LED zasvieti žlto, čaká 1 minútu).</div>
+  <div class="spacer"></div>
+  <button class="main-btn" id="connect" type="button">Pripojiť teplomer</button>
+</main>
+
+<script>
+// plné UUID - Bluefy nerozumie krátkym číselným (0x181A)
+const B = x => `0000${x}-0000-1000-8000-00805f9b34fb`;
+const ESS = B('181a'), TEMP = B('2a6e'), HUM = B('2a6f');
+const BAS = B('180f'), BATT_LEVEL = B('2a19');
+const U = n => `6e4a000${n}-5a1b-4c3e-9b1f-7d2c0e8a9f10`;
+const SVC = U(0), CONTROL = U(2), DATA = U(3), BATT_MV = U(4);
+
+const STORE_KEY = 'teplomer-sht40-historia';
+const KEEP_DAYS = 730;
+const GAP_S = 9000;   // väčšia medzera medzi meraniami = prerušená čiara
+
+const $ = id => document.getElementById(id);
+const errText = e => (e && (e.message || e.name)) || String(e);
+const fmt = (v, d) => v.toLocaleString('sk-SK', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtTime = t => new Date(t * 1000).toLocaleTimeString('sk-SK', { hour: '2-digit', minute: '2-digit' });
+const fmtDateTime = t => {
+  const d = new Date(t * 1000);
+  return `${d.getDate()}. ${d.getMonth() + 1}. ${fmtTime(t)}`;
+};
+
+// ---------- uložená história ----------
+// hist.t = unix čas [s], hist.v = teplota ×100, hist.h = vlhkosť ×100
+let hist = { t: [], v: [], h: [] };
+try {
+  const saved = JSON.parse(localStorage.getItem(STORE_KEY));
+  if (saved && Array.isArray(saved.t)) hist = saved;
+} catch (e) {}
+
+function saveHistory() {
+  const cutoff = Date.now() / 1000 - KEEP_DAYS * 86400;
+  let i = 0;
+  while (i < hist.t.length && hist.t[i] < cutoff) i++;
+  if (i) { hist.t.splice(0, i); hist.v.splice(0, i); hist.h.splice(0, i); }
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(hist)); } catch (e) {}
+}
+
+function mergeRecords(recs) {
+  const last = hist.t.length ? hist.t[hist.t.length - 1] : 0;
+  let unsorted = false;
+  for (const [t, v, h] of recs) {
+    if (t <= last) { if (!hist.t.includes(t)) unsorted = true; else continue; }
+    hist.t.push(t); hist.v.push(v); hist.h.push(h);
+  }
+  if (unsorted) {
+    const idx = hist.t.map((_, i) => i).sort((a, b) => hist.t[a] - hist.t[b]);
+    hist = { t: idx.map(i => hist.t[i]), v: idx.map(i => hist.v[i]), h: idx.map(i => hist.h[i]) };
+  }
+  saveHistory();
+}
+
+// ---------- graf ----------
+let metric = 'v';
+let rangeH = 24;
+let chartModel = null;
+
+function selectSeg(groupId, attr, value) {
+  for (const b of $(groupId).querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset[attr] === String(value)));
+}
+
+function lowerBound(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < x) lo = m + 1; else hi = m; }
+  return lo;
+}
+
+function renderHistory() {
+  const svg = $('chart');
+  const W = 320, H = 170, padL = 34, padR = 4, padT = 8, padB = 20;
+  const now = Date.now() / 1000;
+  const color = metric === 'v' ? 'var(--temp)' : 'var(--hum)';
+  const unit = metric === 'v' ? '°C' : '%';
+  const dec = metric === 'v' ? 1 : 0;
+
+  const from = rangeH ? now - rangeH * 3600 : (hist.t[0] ?? now);
+  const i0 = lowerBound(hist.t, from);
+  const n = hist.t.length - i0;
+  $('count').textContent = hist.t.length
+    ? `V mobile ${hist.t.length.toLocaleString('sk-SK')} meraní od ${fmtDateTime(hist.t[0])}`
+    : '';
+
+  if (n < 2) {
+    chartModel = null;
+    svg.innerHTML = `<text class="empty" x="${W / 2}" y="${H / 2}" text-anchor="middle">${hist.t.length ? 'V tomto období nie sú merania' : 'História sa stiahne po pripojení teplomera'}</text>`;
+    $('readout').innerHTML = '';
+    return;
+  }
+
+  // zhrnutie obdobia
+  let min = Infinity, max = -Infinity, sum = 0;
+  for (let i = i0; i < hist.t.length; i++) {
+    const v = hist[metric][i] / 100;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    sum += v;
+  }
+  const avg = sum / n;
+  const summary = `<div class="stats">
+      <div><span class="label">Min</span><span class="num">${fmt(min, dec)} ${unit}</span></div>
+      <div><span class="label">Priemer</span><span class="num">${fmt(avg, dec)} ${unit}</span></div>
+      <div><span class="label">Max</span><span class="num">${fmt(max, dec)} ${unit}</span></div>
+    </div>`;
+
+  // zlúčenie do stĺpcov podľa času
+  const t0 = rangeH ? from : hist.t[i0];
+  const t1 = Math.max(now, hist.t[hist.t.length - 1]);
+  const cols = 240;
+  const colS = Math.max((t1 - t0) / cols, 1);
+  const buckets = [];
+  for (let i = i0; i < hist.t.length; i++) {
+    const c = Math.min(cols - 1, Math.floor((hist.t[i] - t0) / colS));
+    const b = buckets[buckets.length - 1];
+    if (b && b.c === c) { b.sum += hist[metric][i]; b.n++; b.tl = hist.t[i]; }
+    else buckets.push({ c, sum: hist[metric][i], n: 1, tf: hist.t[i], tl: hist.t[i] });
+  }
+  const pts = buckets.map(b => ({ t: (b.tf + b.tl) / 2, v: b.sum / b.n / 100, tf: b.tf, tl: b.tl }));
+
+  let lo = min, hi = max;
+  const minSpan = metric === 'v' ? 0.5 : 2;
+  if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+  const x = t => padL + (t - t0) / (t1 - t0) * (W - padL - padR);
+  const y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+
+  // čiary prerušené tam, kde chýbajú merania
+  const segments = [];
+  let seg = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (i && pts[i].tf - pts[i - 1].tl > Math.max(GAP_S, colS * 1.5)) { segments.push(seg); seg = []; }
+    seg.push(pts[i]);
+  }
+  segments.push(seg);
+  const base = (H - padB).toFixed(1);
+  let shapes = '';
+  for (const s of segments) {
+    const line = s.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+    if (s.length > 1) {
+      shapes += `<polygon points="${x(s[0].t).toFixed(1)},${base} ${line} ${x(s[s.length - 1].t).toFixed(1)},${base}" fill="${color}" fill-opacity=".12"/>`;
+      shapes += `<polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+    } else {
+      shapes += `<circle cx="${x(s[0].t)}" cy="${y(s[0].v)}" r="1.5" fill="${color}"/>`;
+    }
+  }
+  const last = pts[pts.length - 1];
+  const tl = (rangeH && rangeH <= 24) ? fmtTime : fmtDateTime;
+  svg.innerHTML = `
+    <line x1="${padL}" x2="${W - padR}" y1="${y(hi)}" y2="${y(hi)}" stroke="var(--line)" stroke-dasharray="3 3"/>
+    <line x1="${padL}" x2="${W - padR}" y1="${y(lo)}" y2="${y(lo)}" stroke="var(--line)" stroke-dasharray="3 3"/>
+    <text class="axis" x="0" y="${y(hi) + 3}">${fmt(hi, dec)}</text>
+    <text class="axis" x="0" y="${y(lo) + 3}">${fmt(lo, dec)}</text>
+    <text class="axis" x="${padL}" y="${H - 4}">${tl(t0)}</text>
+    <text class="axis" x="${W - padR}" y="${H - 4}" text-anchor="end">${tl(t1)}</text>
+    <text class="axis" x="${x((t0 + t1) / 2)}" y="${H - 4}" text-anchor="middle">${tl((t0 + t1) / 2)}</text>
+    ${shapes}
+    <circle cx="${x(last.t)}" cy="${y(last.v)}" r="3.5" fill="${color}"/>
+    <g id="cursor" visibility="hidden">
+      <line id="cursor-line" y1="${padT}" y2="${H - padB}" stroke="var(--muted)" stroke-width="1" vector-effect="non-scaling-stroke"/>
+      <circle id="cursor-dot" r="4" fill="${color}" stroke="var(--panel)" stroke-width="2"/>
+    </g>`;
+  chartModel = { pts, x, y, W, unit, dec, summary };
+  $('readout').innerHTML = summary;
+}
+
+function showCursor(clientX) {
+  if (!chartModel) return;
+  const rect = $('chart').getBoundingClientRect();
+  const sx = (clientX - rect.left) / rect.width * chartModel.W;
+  let best = null, bestD = Infinity;
+  for (const p of chartModel.pts) {
+    const d = Math.abs(chartModel.x(p.t) - sx);
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  if (!best) return;
+  const cx = chartModel.x(best.t), cy = chartModel.y(best.v);
+  $('cursor-line').setAttribute('x1', cx); $('cursor-line').setAttribute('x2', cx);
+  $('cursor-dot').setAttribute('cx', cx); $('cursor-dot').setAttribute('cy', cy);
+  $('cursor').setAttribute('visibility', 'visible');
+  const when = best.tl - best.tf > 60 ? `${fmtDateTime(best.tf)} – ${fmtTime(best.tl)} (priemer)` : fmtDateTime(best.tf);
+  $('readout').innerHTML = `<div class="big num">${fmt(best.v, chartModel.dec)} ${chartModel.unit}</div><div class="small">${when}</div>`;
+}
+
+function hideCursor() {
+  if (!chartModel) return;
+  $('cursor').setAttribute('visibility', 'hidden');
+  $('readout').innerHTML = chartModel.summary;
+}
+
+const wrap = $('chart-wrap');
+wrap.addEventListener('pointerdown', e => showCursor(e.clientX));
+wrap.addEventListener('pointermove', e => showCursor(e.clientX));
+wrap.addEventListener('pointerleave', hideCursor);
+wrap.addEventListener('pointercancel', hideCursor);
+wrap.addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') setTimeout(hideCursor, 1500); });
+
+$('metric').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  metric = b.dataset.m; selectSeg('metric', 'm', metric); renderHistory();
+});
+$('range').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  rangeH = Number(b.dataset.r); selectSeg('range', 'r', rangeH); renderHistory();
+});
+
+// ---------- aktuálne hodnoty ----------
+let liveAt = 0;
+
+function showLast() {
+  // pred pripojením ukázať posledné uložené meranie
+  if (liveAt || !hist.t.length) return;
+  const i = hist.t.length - 1;
+  $('temp').textContent = fmt(hist.v[i] / 100, 1);
+  $('hum').textContent = fmt(hist.h[i] / 100, 0);
+  $('hum-bar').style.width = Math.min(100, hist.h[i] / 100) + '%';
+  $('temp-age').textContent = 'Posledné uložené meranie ' + fmtDateTime(hist.t[i]);
+}
+
+function onTemp(view) {
+  liveAt = Date.now();
+  if (sensorMissing) showSensorError(false);   // senzor sa medzitým ozval
+  $('temp').textContent = fmt(view.getInt16(0, true) / 100, 1);
+  $('temp-age').textContent = 'Živé meranie ' + new Date().toLocaleTimeString('sk-SK');
+}
+
+function onHum(view) {
+  const h = view.getUint16(0, true) / 100;
+  $('hum').textContent = fmt(h, 0);
+  $('hum-bar').style.width = Math.min(100, h) + '%';
+}
+
+let battLevel = null, battMv = null;
+function showBattery() {
+  if (battMv === null) return;
+  if (battMv === 0) {
+    $('batt').textContent = '--';
+    $('batt-bar').style.width = '0';
+    $('batt-v').textContent = 'Meranie batérie nie je zapojené';
+    $('batt-card').removeAttribute('data-low');
+    return;
+  }
+  $('batt').textContent = battLevel ?? '--';
+  $('batt-bar').style.width = (battLevel ?? 0) + '%';
+  $('batt-v').textContent = fmt(battMv / 1000, 2) + ' V' + (battMv > 4250 ? ' · nabíja sa' : '');
+  if (battLevel !== null && battLevel <= 15) $('batt-card').setAttribute('data-low', '');
+  else $('batt-card').removeAttribute('data-low');
+}
+
+// ---------- Bluetooth ----------
+let device = null;
+let control = null;
+let wantConnected = false;
+let connecting = false;   // čaká sa, kým sa teplomer zobudí
+let syncWaiter = null;
+let incoming = [];
+let syncTimer = null;
+let deleteWaiter = null;
+
+let sensorMissing = false;
+function showSensorError(missing) {
+  sensorMissing = missing;
+  $('sensor-err').hidden = !missing;
+  if ($('status').dataset.state === 'on') setStatus('on', missing ? 'Pripojené – chyba senzora' : 'Pripojené');
+}
+
+function setStatus(state, text) {
+  $('status').dataset.state = state;
+  $('status-text').textContent = text;
+}
+
+function setButton(connected) {
+  $('connect').textContent = connecting ? 'Zrušiť' : connected ? 'Odpojiť' : 'Pripojiť teplomer';
+  $('connect').classList.toggle('secondary', connected || connecting);
+}
+
+function onData(e) {
+  const v = e.target.value;
+  if (!v || v.byteLength < 1) return;
+  const type = v.getUint8(0);
+  if (type === 1) {
+    for (let o = 1; o + 8 <= v.byteLength; o += 8) {
+      incoming.push([v.getUint32(o, true), v.getInt16(o + 4, true), v.getUint16(o + 6, true)]);
+    }
+  } else if (type === 2 && syncWaiter && v.byteLength >= 5) {
+    syncWaiter.resolve(v.getUint32(1, true));
+  } else if (type === 3 && deleteWaiter && v.byteLength >= 5) {
+    deleteWaiter.resolve(v.getUint32(1, true));
+  }
+}
+
+async function writeControl(cmd, value, value2) {
+  const buf = new DataView(new ArrayBuffer(value2 === undefined ? 5 : 9));
+  buf.setUint8(0, cmd);
+  buf.setUint32(1, value >>> 0, true);
+  if (value2 !== undefined) buf.setUint32(5, value2 >>> 0, true);
+  if (control.writeValueWithResponse) await control.writeValueWithResponse(buf.buffer);
+  else await control.writeValue(buf.buffer);
+}
+
+async function syncHistory() {
+  if (syncWaiter || !control) return;
+  incoming = [];
+  const done = new Promise((resolve, reject) => {
+    syncWaiter = { resolve, reject };
+    setTimeout(() => reject(new Error('teplomer neodpovedá')), 90000);
+  });
+  try {
+    const last = hist.t.length ? hist.t[hist.t.length - 1] : 0;
+    await writeControl(2, last);
+    await done;
+    if (incoming.length) {
+      mergeRecords(incoming);
+      renderHistory();
+      updateDelete();
+    }
+    return incoming.length;
+  } finally {
+    syncWaiter = null;
+  }
+}
+
+async function subscribe(service, uuid, handler, minBytes = 1) {
+  // prázdna hodnota (napr. senzor po zobudení nenájdený) -> preskočiť, nie spadnúť
+  const safe = v => { if (v && v.byteLength >= minBytes) handler(v); };
+  const ch = await service.getCharacteristic(uuid);
+  const first = await ch.readValue();
+  safe(first);
+  ch.addEventListener('characteristicvaluechanged', e => safe(e.target.value));
+  await ch.startNotifications();
+  return !!first && first.byteLength >= minBytes;   // false = teplomer hodnotu nemá
+}
+
+async function connectGatt() {
+  showSensorError(false);
+  setStatus('busy', 'Čakám na teplomer…');
+  $('updated').textContent = 'Dotkni sa tlačidla na teplomeri a podrž prst asi pol sekundy (LED zasvieti žlto).';
+  const server = await device.gatt.connect();
+  setStatus('busy', 'Sťahujem históriu…');
+
+  const svc = await server.getPrimaryService(SVC);
+  control = await svc.getCharacteristic(CONTROL);
+  const data = await svc.getCharacteristic(DATA);
+  data.addEventListener('characteristicvaluechanged', onData);
+  await data.startNotifications();
+  await writeControl(1, Math.floor(Date.now() / 1000));   // nastaviť hodiny teplomera
+  const got = await syncHistory();
+
+  const ess = await server.getPrimaryService(ESS);
+  const humOk = await subscribe(ess, HUM, onHum, 2);
+  const tempOk = await subscribe(ess, TEMP, onTemp, 2);
+  await subscribe(svc, BATT_MV, v => { battMv = v.getUint16(0, true); showBattery(); }, 2);
+  try {
+    const bas = await server.getPrimaryService(BAS);
+    await subscribe(bas, BATT_LEVEL, v => { battLevel = v.getUint8(0); showBattery(); });
+  } catch (e) {}
+
+  setStatus('on', 'Pripojené');
+  showSensorError(!tempOk || !humOk);
+  setButton(true);
+  updateDelete();
+  $('updated').textContent = `Stiahnutých ${got.toLocaleString('sk-SK')} nových meraní`;
+  clearInterval(syncTimer);
+  syncTimer = setInterval(() => syncHistory().catch(() => {}), 60000);
+}
+
+const WAIT_MS = 120000;   // ako dlho čakať, kým sa teplomer zobudí
+const pause = ms => new Promise(r => setTimeout(r, ms));
+
+// Pripojenie čaká, kým sa teplomer zobudí (dotyk). iPhone si požiadavku na
+// pripojenie pamätá - keby to aplikácia vzdala, teplomer by sa po zobudení pripojil
+// bez jej vedomia (LED zelená, v aplikácii „Odpojené“). Preto sa čakanie pri
+// zrušení alebo po čase vždy ukončí cez disconnect().
+async function connect() {
+  if (connecting) return;
+  wantConnected = true;
+  connecting = true;
+  setButton(false);
+  const deadline = Date.now() + WAIT_MS;
+  let err = null;
+  try {
+    while (wantConnected) {
+      try {
+        await connectGatt();
+        return;   // pripojené
+      } catch (e) {
+        err = e;
+        // spojenie vzniklo, ale zlyhalo neskôr (napr. sťahovanie histórie) - skutočná chyba
+        if (device && device.gatt.connected) break;
+        if (Date.now() > deadline) break;
+        setStatus('busy', 'Čakám na teplomer…');
+        $('updated').textContent = 'Dotkni sa tlačidla na teplomeri a podrž prst asi pol sekundy (LED zasvieti žlto).';
+        await pause(1000);
+      }
+    }
+    // zrušené, vypršal čas alebo chyba: ukončiť spojenie aj čakajúce pripojenie
+    wantConnected = false;
+    clearInterval(syncTimer);
+    try { if (device) device.gatt.disconnect(); } catch (_) {}
+    setStatus('off', 'Odpojené');
+    $('updated').textContent = err && !connecting ? 'Pripájanie zrušené.'
+      : 'Nepodarilo sa pripojiť (' + (err ? errText(err) : 'zrušené') + '). Skúste to znova.';
+  } finally {
+    connecting = false;
+    setButton(!!(device && device.gatt.connected));
+  }
+}
+
+function onDisconnected() {
+  clearInterval(syncTimer);
+  control = null;
+  liveAt = 0;
+  if (syncWaiter) syncWaiter.reject(new Error('spojenie prerušené'));
+  if (deleteWaiter) deleteWaiter.reject(new Error('spojenie prerušené'));
+  updateDelete();
+  setStatus('off', 'Odpojené');
+  setButton(false);
+  showLast();
+  // teplomer po 10 minútach spojenie sám ukončí, aby šetril batériu
+  if (wantConnected && document.visibilityState === 'visible') connect();
+}
+
+$('connect').addEventListener('click', async () => {
+  if (connecting) {   // zrušiť čakanie na teplomer
+    connecting = false;
+    wantConnected = false;
+    try { device.gatt.disconnect(); } catch (_) {}
+    return;
+  }
+  if (device && device.gatt.connected) {
+    wantConnected = false;
+    device.gatt.disconnect();
+    return;
+  }
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [ESS] }],
+        optionalServices: [ESS, BAS, SVC],
+      });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+    }
+    await connect();
+  } catch (e) {
+    if (!e || e.name !== 'NotFoundError') $('updated').textContent = 'Nepodarilo sa vybrať teplomer: ' + errText(e);
+  }
+});
+
+// keď stránku nevidno, odpojiť sa, aby teplomer mohol zaspať
+document.addEventListener('visibilitychange', () => {
+  if (!device) return;
+  if (document.visibilityState === 'hidden' && device.gatt.connected) {
+    device.gatt.disconnect();
+  } else if (document.visibilityState === 'visible' && wantConnected && !device.gatt.connected) {
+    connect();
+  }
+});
+
+// ---------- mazanie meraní ----------
+// hodnota z <input type="datetime-local"> je miestny čas
+const fromLocalInput = s => (s ? Math.floor(new Date(s).getTime() / 1000) : NaN);
+
+function deleteRangeSel() {
+  const from = fromLocalInput($('del-from').value);
+  const to = fromLocalInput($('del-to').value) + 59;   // celá zvolená minúta
+  return [from, to];
+}
+
+function updateDelete() {
+  const [from, to] = deleteRangeSel();
+  const valid = !isNaN(from) && !isNaN(to) && from <= to;
+  if (!valid) {
+    $('del-info').textContent = 'Zvoľ začiatok a koniec obdobia.';
+  } else {
+    const n = lowerBound(hist.t, to + 1) - lowerBound(hist.t, from);
+    $('del-info').textContent = `V tomto zariadení ${n.toLocaleString('sk-SK')} meraní v tomto období.`
+      + (control ? '' : ' Na vymazanie sa pripoj k teplomeru.');
+  }
+  $('del-btn').disabled = !valid || !control || !!deleteWaiter;
+}
+
+$('del-from').addEventListener('input', updateDelete);
+$('del-to').addEventListener('input', updateDelete);
+
+$('del-btn').addEventListener('click', async () => {
+  const [from, to] = deleteRangeSel();
+  if (!confirm(`Naozaj vymazať merania od ${fmtDateTime(from)} do ${fmtDateTime(to)}?\n\nVymažú sa v teplomere aj tu a nedajú sa obnoviť.`)) return;
+  const done = new Promise((resolve, reject) => {
+    deleteWaiter = { resolve, reject };
+    setTimeout(() => reject(new Error('teplomer neodpovedá')), 30000);
+  });
+  done.catch(() => {});
+  updateDelete();
+  try {
+    await writeControl(3, from, to);
+    const removed = await done;
+    // teplomer už merania nemá - zmazať aj tu, inak by sa znova nestiahli, ale ostali by v grafe
+    const keep = [];
+    for (let i = 0; i < hist.t.length; i++) if (hist.t[i] < from || hist.t[i] > to) keep.push(i);
+    hist = { t: keep.map(i => hist.t[i]), v: keep.map(i => hist.v[i]), h: keep.map(i => hist.h[i]) };
+    saveHistory();
+    renderHistory();
+    $('updated').textContent = `Vymazaných ${removed.toLocaleString('sk-SK')} meraní v teplomere`;
+  } catch (e) {
+    $('updated').textContent = 'Mazanie sa nepodarilo (' + errText(e) + ').';
+  } finally {
+    deleteWaiter = null;
+    updateDelete();
+  }
+});
+
+if (!navigator.bluetooth) {
+  $('unsupported').hidden = false;
+  $('connect').disabled = true;
+}
+showLast();
+renderHistory();
+updateDelete();
+setInterval(renderHistory, 60000);
+</script>
+</body>
+</html>
